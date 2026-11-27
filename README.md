@@ -33,6 +33,8 @@ Khác với các ứng dụng bắt người dùng phải chia vai trò cứng n
 
 ---
 
+**Tải tất cả (.zip)** xuất hiện khi nhận từ hai tệp trở lên. Fylink tạo một tệp `fylink-files.zip` ngay trên thiết bị nhận. Nếu ZIP đạt giới hạn 4 GiB, bạn vẫn có thể tải từng tệp.
+
 ## 🛠️ Công nghệ & Bảo mật
 
 - **P2P tuyệt đối**: Không có bất kỳ dữ liệu tệp tin nào được tải lên cloud/server.

@@ -18,6 +18,7 @@ import {
 
 import { WebRTCManager } from './webrtc.js';
 import { TransferCoordinator } from './protocol.js';
+import { createZip } from './zip.js';
 
 // Application State
 const state = {
@@ -213,7 +214,7 @@ function switchTab(tabId) {
 async function addFiles(fileList) {
   const existingNames = new Set(state.stagedItems.map(i => i.name));
 
-  for (const file of fileList) {
+  for (const file of Array.from(fileList)) {
     const rawName = file.name || (file.type.startsWith('image/') ? 'image.png' : 'unnamed-file');
     const uniqueName = deduplicateFilename(rawName, existingNames);
 
@@ -583,6 +584,7 @@ function setupCoordinator(conn) {
       DOM.receivedTextBox.classList.add('hidden');
       DOM.receivedLinkBox.classList.add('hidden');
       DOM.receivedFilesBox.classList.add('hidden');
+      DOM.btnDownloadAll.onclick = null;
 
       if (result.type === 'text') {
         DOM.receivedTextBox.classList.remove('hidden');
@@ -600,9 +602,9 @@ function setupCoordinator(conn) {
       } else if (result.files && result.files.length > 0) {
         DOM.receivedFilesBox.classList.remove('hidden');
         DOM.receivedFilesCount.textContent = result.files.length;
-        DOM.btnDownloadAll.textContent = result.files.length > 1
-          ? `Tải tất cả (${result.files.length})`
-          : 'Tải về';
+        DOM.btnDownloadAll.classList.toggle('hidden', result.files.length < 2);
+        DOM.btnDownloadAll.disabled = false;
+        DOM.btnDownloadAll.textContent = 'Tải tất cả (.zip)';
         DOM.receivedMediaGallery.innerHTML = '';
         DOM.receivedFilesList.innerHTML = '';
 
@@ -656,18 +658,35 @@ function setupCoordinator(conn) {
           DOM.receivedFilesList.appendChild(row);
         });
 
-        DOM.btnDownloadAll.onclick = () => {
-          result.files.forEach((fileItem, idx) => {
-            setTimeout(() => {
-              const a = document.createElement('a');
-              a.href = fileItem.url;
-              a.download = fileItem.name;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-            }, idx * 250);
-          });
+        const downloadZip = async () => {
+          DOM.btnDownloadAll.disabled = true;
+          DOM.btnDownloadAll.textContent = 'Đang tạo ZIP…';
+          try {
+            const archive = await createZip(result.files);
+            if (DOM.btnDownloadAll.onclick !== downloadZip) return;
+
+            const url = URL.createObjectURL(archive);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'fylink-files.zip';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          } catch (error) {
+            if (DOM.btnDownloadAll.onclick === downloadZip) {
+              showToast(error instanceof RangeError
+                ? 'Các tệp vượt giới hạn ZIP. Hãy tải từng tệp.'
+                : 'Không thể tạo ZIP. Hãy thử lại hoặc tải từng tệp.');
+            }
+          } finally {
+            if (DOM.btnDownloadAll.onclick === downloadZip) {
+              DOM.btnDownloadAll.disabled = false;
+              DOM.btnDownloadAll.textContent = 'Tải tất cả (.zip)';
+            }
+          }
         };
+        DOM.btnDownloadAll.onclick = downloadZip;
       }
     },
     onError: (msg) => {
