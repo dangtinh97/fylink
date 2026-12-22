@@ -12,6 +12,30 @@ export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' }
 ];
 
+// Only expose the selected route and latency, never candidate addresses.
+export async function getConnectionSummary(pc) {
+  if (!pc?.getStats) return '';
+  const stats = await pc.getStats();
+  const reports = [...stats.values()];
+  const transport = reports.find(s => s.type === 'transport' && s.selectedCandidatePairId);
+  const pair = transport
+    ? stats.get(transport.selectedCandidatePairId)
+    : reports.find(s => s.type === 'candidate-pair' && s.selected && s.state === 'succeeded');
+  if (!pair) return '';
+
+  const local = stats.get(pair.localCandidateId);
+  const remote = stats.get(pair.remoteCandidateId);
+  const types = [local?.candidateType, remote?.candidateType];
+  const details = [];
+  if (types.includes('relay')) details.push('Qua máy chủ chuyển tiếp');
+  else if (types.every(Boolean)) details.push('Kết nối trực tiếp');
+  if (local?.protocol) details.push(local.protocol.toUpperCase());
+  if (Number.isFinite(pair.currentRoundTripTime)) {
+    details.push(`Độ trễ khứ hồi ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+  }
+  return details.join(' · ');
+}
+
 export class WebRTCManager {
   constructor(options = {}) {
     this.options = options;

@@ -16,7 +16,7 @@ import {
   copyToClipboard
 } from './utils.js';
 
-import { WebRTCManager } from './webrtc.js';
+import { WebRTCManager, getConnectionSummary } from './webrtc.js';
 import { TransferCoordinator } from './protocol.js';
 import { createZip } from './zip.js';
 
@@ -81,6 +81,7 @@ const DOM = {
   transferMetricsSpeed: document.getElementById('transfer-metrics-speed'),
   transferMetricsBytes: document.getElementById('transfer-metrics-bytes'),
   transferMetricsEta: document.getElementById('transfer-metrics-eta'),
+  transferConnection: document.getElementById('transfer-connection'),
 
   // Received Content Card
   receivedContentCard: document.getElementById('received-content-card'),
@@ -515,6 +516,17 @@ function initWebRTC() {
 }
 
 function setupCoordinator(conn) {
+  let nextStatsCheck = 0;
+  DOM.transferConnection.textContent = '';
+
+  function updateConnectionSummary() {
+    if (Date.now() < nextStatsCheck) return;
+    nextStatsCheck = Date.now() + 3000;
+    getConnectionSummary(conn.peerConnection).catch(() => '').then(summary => {
+      if (state.webrtc.connection === conn) DOM.transferConnection.textContent = summary;
+    });
+  }
+
   state.coordinator = new TransferCoordinator(conn, {
     myDeviceName: state.deviceName,
     onPeerInfo: (info) => {
@@ -555,6 +567,7 @@ function setupCoordinator(conn) {
       }
     },
     onProgress: (m) => {
+      updateConnectionSummary();
       DOM.transferProgressCard.classList.remove('hidden');
       const countPrefix = m.totalFiles > 1 ? ` (${(m.fileIndex ?? 0) + 1}/${m.totalFiles})` : '';
       DOM.transferStatusLabel.textContent = m.mode === 'sending'
@@ -725,6 +738,10 @@ function switchToDiscoveryView() {
 function sendActiveContent() {
   if (!state.coordinator) {
     showToast('Chưa kết nối với thiết bị.');
+    return;
+  }
+  if (state.coordinator.isSending) {
+    showToast('Hãy chờ lượt gửi hiện tại hoàn tất.');
     return;
   }
 

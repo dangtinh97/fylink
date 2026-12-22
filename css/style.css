@@ -727,6 +727,10 @@ body {
   color: var(--text-muted);
 }
 
+#transfer-connection:not(:empty) {
+  margin-top: 0.5rem;
+}
+
 /* Receiver Join Screen */
 .join-container {
   max-width: 420px;
