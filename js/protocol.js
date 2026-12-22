@@ -5,8 +5,11 @@
 
 import { calculateSha256 } from './utils.js';
 
-export const CHUNK_SIZE = 64 * 1024; // 64 KB per chunk
-export const MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MB buffer limit before applying backpressure
+const HEADER_SIZE = 16;
+export const CHUNK_SIZE = 64 * 1024 - HEADER_SIZE;
+const READ_SIZE = 1024 * 1024;
+const PROGRESS_INTERVAL_MS = 100;
+export const MAX_BUFFERED_AMOUNT = 1024 * 1024;
 export const PACKET_MAGIC = 0x46594C4B; // "FYLK" in hex
 export const PROTOCOL_TYPES = {
   SESSION_INIT: 'session:init',
@@ -31,9 +34,8 @@ export const PROTOCOL_TYPES = {
  * [16..] Raw chunk data
  */
 export function createBinaryChunkPacket(fileIndex, chunkIndex, chunkArrayBuffer) {
-  const headerSize = 16;
   const payloadSize = chunkArrayBuffer.byteLength;
-  const packetBuffer = new ArrayBuffer(headerSize + payloadSize);
+  const packetBuffer = new ArrayBuffer(HEADER_SIZE + payloadSize);
   const dataView = new DataView(packetBuffer);
 
   dataView.setUint32(0, PACKET_MAGIC, false);
@@ -41,8 +43,8 @@ export function createBinaryChunkPacket(fileIndex, chunkIndex, chunkArrayBuffer)
   dataView.setUint32(8, chunkIndex, false);
   dataView.setUint32(12, payloadSize, false);
 
-  const uint8View = new Uint8Array(packetBuffer, headerSize);
-  uint8View.set(new Uint8Array(chunkArrayBuffer));
+  const uint8View = new Uint8Array(packetBuffer, HEADER_SIZE);
+  uint8View.set(chunkArrayBuffer instanceof Uint8Array ? chunkArrayBuffer : new Uint8Array(chunkArrayBuffer));
 
   return packetBuffer;
 }
@@ -51,21 +53,11 @@ export function createBinaryChunkPacket(fileIndex, chunkIndex, chunkArrayBuffer)
  * Parses binary chunk packet from ArrayBuffer, Uint8Array or any TypedArray
  */
 export function parseBinaryChunkPacket(bufferOrView) {
-  let arrayBuffer;
-  if (bufferOrView instanceof ArrayBuffer) {
-    arrayBuffer = bufferOrView;
-  } else if (ArrayBuffer.isView(bufferOrView)) {
-    // Trích xuất buffer chính xác từ Uint8Array hoặc DataView
-    arrayBuffer = bufferOrView.buffer.slice(
-      bufferOrView.byteOffset,
-      bufferOrView.byteOffset + bufferOrView.byteLength
-    );
-  } else {
-    return null;
-  }
-
-  if (arrayBuffer.byteLength < 16) return null;
-  const dataView = new DataView(arrayBuffer);
+  if (!(bufferOrView instanceof ArrayBuffer) && !ArrayBuffer.isView(bufferOrView)) return null;
+  if (bufferOrView.byteLength < HEADER_SIZE) return null;
+  const dataView = ArrayBuffer.isView(bufferOrView)
+    ? new DataView(bufferOrView.buffer, bufferOrView.byteOffset, bufferOrView.byteLength)
+    : new DataView(bufferOrView);
   const magic = dataView.getUint32(0, false);
   if (magic !== PACKET_MAGIC) {
     console.warn('[Protocol] Magic header không khớp:', magic.toString(16));
@@ -76,7 +68,9 @@ export function parseBinaryChunkPacket(bufferOrView) {
   const chunkIndex = dataView.getUint32(8, false);
   const payloadLength = dataView.getUint32(12, false);
 
-  const chunkData = arrayBuffer.slice(16, 16 + payloadLength);
+  if (payloadLength !== dataView.byteLength - HEADER_SIZE) return null;
+  // Keep a view of the received packet until it is batched into a Blob.
+  const chunkData = new Uint8Array(dataView.buffer, dataView.byteOffset + HEADER_SIZE, payloadLength);
   return { fileIndex, chunkIndex, payloadLength, chunkData };
 }
 
@@ -97,14 +91,14 @@ export class TransferCoordinator {
     // Transfer status tracking
     this.isSending = false;
     this.isReceiving = false;
-    this.isCancelled = false;
+    this.sendController = null;
 
     // Sender metrics
     this.outContentData = null;
     this.outLocalFiles = [];
     this.outTotalBytes = 0;
     this.outTransferredBytes = 0;
-    this.outStartTime = 0;
+    this.outLastProgress = 0;
     this.outLastSpeedUpdate = 0;
     this.outBytesSinceLastSpeed = 0;
     this.outCurrentSpeed = 0;
@@ -115,7 +109,7 @@ export class TransferCoordinator {
     this.inTransferredBytes = 0;
     this.inFiles = [];
     this.inFileStates = new Map();
-    this.inCurrentFile = null;
+    this.inLastProgress = 0;
     this.inLastSpeedUpdate = 0;
     this.inBytesSinceLastSpeed = 0;
     this.inCurrentSpeed = 0;
@@ -131,18 +125,20 @@ export class TransferCoordinator {
       // Xử lý tuần tự theo hàng đợi để tránh race condition khi nhận nhiều ảnh/file liên tiếp
       this._receiveQueue = this._receiveQueue
         .then(() => this.processIncomingData(data))
-        .catch((err) => {
-          console.error('[Protocol] Lỗi xử lý dữ liệu đến:', err);
+        .catch(() => {
+          this.failTransfer('Không thể xử lý dữ liệu nhận được. Hãy thử gửi lại.');
         });
     });
 
     this.conn.on('close', () => {
       if (this.isSending || this.isReceiving) {
+        this.stopTransfer();
         this.onError('Kết nối bị đóng trong quá trình truyền dữ liệu.');
       }
     });
 
     this.conn.on('error', (err) => {
+      this.stopTransfer();
       this.onError('Lỗi kết nối WebRTC: ' + (err.message || 'Lỗi mạng'));
     });
   }
@@ -150,12 +146,7 @@ export class TransferCoordinator {
   async processIncomingData(data) {
     // 1. Dữ liệu nhị phân: Blob
     if (data instanceof Blob) {
-      try {
-        const ab = await data.arrayBuffer();
-        this.handleBinaryChunk(ab);
-      } catch (e) {
-        console.error('[Protocol] Lỗi đọc Blob chunk:', e);
-      }
+      this.handleBinaryChunk(await data.arrayBuffer());
       return;
     }
 
@@ -169,7 +160,7 @@ export class TransferCoordinator {
     if (typeof data === 'string') {
       try {
         const parsed = JSON.parse(data);
-        await this.handleMessage(parsed);
+        return this.handleMessage(parsed);
       } catch {
         // chuỗi thuần
       }
@@ -213,14 +204,21 @@ export class TransferCoordinator {
         break;
 
       case PROTOCOL_TYPES.CONTENT_ACCEPT:
-        if (this.isSending) {
+        if (this.isSending && !this.sendController) {
           this.onStatusChange('sending');
-          await this.executeSendProcess();
+          // Leave the receive queue free for cancellation and error messages.
+          this.sendController = new AbortController();
+          const { signal } = this.sendController;
+          this.executeSendProcess(signal).catch(() => {
+            if (!signal.aborted) this.failTransfer('Không thể gửi tệp. Hãy kiểm tra kết nối và thử lại.');
+          });
         }
         break;
 
       case PROTOCOL_TYPES.CONTENT_REJECT:
         if (this.isSending) {
+          this.sendController?.abort();
+          this.sendController = null;
           this.isSending = false;
           this.onStatusChange('rejected');
           this.onError('Thiết bị nhận đã từ chối chia sẻ.');
@@ -228,6 +226,8 @@ export class TransferCoordinator {
         break;
 
       case PROTOCOL_TYPES.TEXT_DATA:
+        if (!this.isReceiving || this.inOffer?.contentType !== 'text') return;
+        this.isReceiving = false;
         this.onTransferComplete({
           type: 'text',
           text: msg.text,
@@ -237,6 +237,8 @@ export class TransferCoordinator {
         break;
 
       case PROTOCOL_TYPES.LINK_DATA:
+        if (!this.isReceiving || this.inOffer?.contentType !== 'link') return;
+        this.isReceiving = false;
         this.onTransferComplete({
           type: 'link',
           url: msg.url,
@@ -249,11 +251,20 @@ export class TransferCoordinator {
 
       case PROTOCOL_TYPES.FILE_META: {
         const idx = msg.fileIndex ?? 0;
-        console.log('[Protocol] Bắt đầu nhận file:', msg.name, 'Index:', idx, 'Kích thước dự kiến:', msg.size, 'Chunks:', msg.totalChunks);
-        this.inCurrentFile = msg;
+        if (!this.isReceiving) return;
+        if (!['files', 'image', 'video'].includes(this.inOffer?.contentType) ||
+            idx !== this.inFiles.length || this.inFileStates.has(idx) ||
+            !Number.isSafeInteger(msg.size) || msg.size < 0 ||
+            this.inTransferredBytes + msg.size > this.inTotalBytes) {
+          this.failTransfer('Thông tin tệp không khớp với yêu cầu đã nhận.');
+          return;
+        }
         this.inFileStates.set(idx, {
           meta: msg,
+          parts: [],
           chunks: [],
+          nextIndex: 0,
+          pendingBytes: 0,
           receivedBytes: 0
         });
         this.onStatusChange('receiving', { file: msg });
@@ -265,20 +276,19 @@ export class TransferCoordinator {
         break;
 
       case PROTOCOL_TYPES.TRANSFER_CANCEL:
-        this.isCancelled = true;
-        this.isSending = false;
-        this.isReceiving = false;
+        this.stopTransfer();
         this.onCancelled('Quá trình truyền bị hủy bởi thiết bị kia.');
         break;
 
       case PROTOCOL_TYPES.TRANSFER_ERROR:
-        this.isSending = false;
-        this.isReceiving = false;
+        this.stopTransfer();
         this.onError(msg.reason || 'Lỗi truyền dữ liệu từ phía đối phương.');
         break;
 
       case PROTOCOL_TYPES.TRANSFER_ACK:
-        if (this.isSending && msg.success) {
+        if (this.isSending && this.sendController && msg.success) {
+          this.sendController?.abort();
+          this.sendController = null;
           this.isSending = false;
           this.onStatusChange('completed');
           this.onTransferComplete({ success: true, isSender: true });
@@ -288,19 +298,24 @@ export class TransferCoordinator {
   }
 
   handleBinaryChunk(bufferOrView) {
+    if (!this.isReceiving) return;
     const packet = parseBinaryChunkPacket(bufferOrView);
-    if (!packet) {
-      console.error('[Protocol] Gói nhị phân không hợp lệ hoặc sai định dạng');
+    const fileState = packet && this.inFileStates.get(packet.fileIndex);
+    // FyLink uses an ordered, reliable DataChannel.
+    if (!fileState || packet.chunkIndex !== fileState.nextIndex ||
+        fileState.receivedBytes + packet.payloadLength > fileState.meta.size) {
+      this.failTransfer('Dữ liệu tệp không hợp lệ. Hãy gửi lại.');
       return;
     }
 
-    const fileState = this.inFileStates.get(packet.fileIndex);
-    if (!fileState) {
-      console.warn('[Protocol] Nhận chunk cho fileIndex chưa có metadata:', packet.fileIndex);
-      return;
+    fileState.nextIndex++;
+    fileState.chunks.push(packet.chunkData);
+    fileState.pendingBytes += packet.payloadLength;
+    if (fileState.pendingBytes >= 4 * 1024 * 1024) {
+      fileState.parts.push(new Blob(fileState.chunks));
+      fileState.chunks = [];
+      fileState.pendingBytes = 0;
     }
-
-    fileState.chunks[packet.chunkIndex] = packet.chunkData;
     fileState.receivedBytes += packet.payloadLength;
     this.inTransferredBytes += packet.payloadLength;
     this.inBytesSinceLastSpeed += packet.payloadLength;
@@ -313,6 +328,9 @@ export class TransferCoordinator {
       this.inBytesSinceLastSpeed = 0;
     }
 
+    if (fileState.receivedBytes !== fileState.meta.size &&
+        now - this.inLastProgress < PROGRESS_INTERVAL_MS) return;
+    this.inLastProgress = now;
     const currentFileMeta = fileState.meta;
     const currentFileProgress = currentFileMeta && currentFileMeta.size > 0
       ? (fileState.receivedBytes / currentFileMeta.size) * 100
@@ -341,33 +359,34 @@ export class TransferCoordinator {
   async finalizeReceivedFile(msg) {
     const idx = msg.fileIndex ?? 0;
     const fileState = this.inFileStates.get(idx);
-    if (!fileState) return;
+    if (!this.isReceiving) return;
 
-    const fileMeta = fileState.meta;
-    const orderedChunks = fileState.chunks.filter(Boolean);
-    const blob = new Blob(orderedChunks, {
+    const fileMeta = fileState?.meta;
+    if (!fileMeta || fileState.receivedBytes !== fileMeta.size ||
+        (fileMeta.size > 0 && fileState.nextIndex !== fileMeta.totalChunks) ||
+        (msg.isLastFile && (this.inTransferredBytes !== this.inTotalBytes ||
+          this.inFiles.length + 1 !== this.inOffer.itemCount))) {
+      this.failTransfer('Tệp nhận được chưa đầy đủ. Hãy gửi lại.');
+      return;
+    }
+    const blob = new Blob([...fileState.parts, ...fileState.chunks], {
       type: fileMeta.mimeType || 'application/octet-stream'
     });
 
-    console.log(`[Protocol] Nhận xong file "${fileMeta.name}" (#${idx}): ${orderedChunks.length} chunks, tổng ${blob.size} bytes`);
-
-    let checksumValid = true;
+    let checksumValid = false;
     if (fileMeta.checksum && blob.size > 0) {
-      try {
-        const buffer = await blob.arrayBuffer();
-        const calculatedHash = await calculateSha256(buffer);
-        if (calculatedHash && calculatedHash !== fileMeta.checksum) {
-          console.warn('[Protocol] Mã băm SHA-256 không khớp cho file:', fileMeta.name);
-          checksumValid = false;
-        }
-      } catch (err) {
-        console.warn('Lỗi kiểm tra checksum:', err);
+      const calculatedHash = await calculateSha256(await blob.arrayBuffer());
+      if (!this.isReceiving || this.inFileStates.get(idx) !== fileState) return;
+      if (calculatedHash && calculatedHash !== fileMeta.checksum) {
+        this.failTransfer('Nội dung tệp không khớp. Hãy gửi lại.');
+        return;
       }
+      checksumValid = !!calculatedHash;
     }
 
     this.inFiles.push({
       name: fileMeta.name,
-      size: blob.size > 0 ? blob.size : (fileMeta.size || 0),
+      size: blob.size,
       mimeType: fileMeta.mimeType || 'application/octet-stream',
       blob,
       url: URL.createObjectURL(blob),
@@ -392,12 +411,12 @@ export class TransferCoordinator {
    * Bắt đầu gửi nội dung tới đối phương
    */
   sendOffer(contentData, localFiles = []) {
+    if (this.isSending) return;
     this.outContentData = contentData;
     this.outLocalFiles = localFiles && localFiles.length > 0 ? localFiles : (contentData.files || []);
     this.outTotalBytes = contentData.totalSize || 0;
     this.outTransferredBytes = 0;
     this.isSending = true;
-    this.isCancelled = false;
     this.onStatusChange('offered');
 
     // Không chuyển object DOM File qua mạng để tránh lỗi serialization
@@ -411,6 +430,8 @@ export class TransferCoordinator {
     this.inFiles = [];
     this.inFileStates.clear();
     this.inLastSpeedUpdate = Date.now();
+    this.inCurrentSpeed = 0;
+    this.inLastProgress = 0;
     this.inBytesSinceLastSpeed = 0;
     this.sendMessage(PROTOCOL_TYPES.CONTENT_ACCEPT);
     this.onStatusChange('receiving');
@@ -422,17 +443,34 @@ export class TransferCoordinator {
     this.onStatusChange('idle');
   }
 
-  cancelTransfer() {
-    this.isCancelled = true;
+  stopTransfer() {
+    this.sendController?.abort();
+    this.sendController = null;
     this.isSending = false;
     this.isReceiving = false;
+    this.inFileStates.clear();
+  }
+
+  failTransfer(reason) {
+    this.stopTransfer();
+    this.onError(reason);
+    try {
+      if (this.conn.open) this.sendMessage(PROTOCOL_TYPES.TRANSFER_ERROR, { reason });
+    } catch {
+      // The channel may already have closed.
+    }
+  }
+
+  cancelTransfer() {
+    this.stopTransfer();
     this.sendMessage(PROTOCOL_TYPES.TRANSFER_CANCEL);
     this.onCancelled('Bạn đã hủy chuyển dữ liệu.');
   }
 
-  async executeSendProcess() {
+  async executeSendProcess(signal = new AbortController().signal) {
     if (!this.outContentData) return;
-    this.outStartTime = Date.now();
+    this.outCurrentSpeed = 0;
+    this.outLastProgress = 0;
     this.outLastSpeedUpdate = Date.now();
     this.outBytesSinceLastSpeed = 0;
 
@@ -459,33 +497,29 @@ export class TransferCoordinator {
     // Gửi binary file/ảnh/video từ danh sách local
     const files = this.outLocalFiles || [];
     for (let fIdx = 0; fIdx < files.length; fIdx++) {
-      if (this.isCancelled) break;
+      if (signal.aborted) break;
       const fileItem = files[fIdx];
-      await this.sendFileItem(fileItem, fIdx, fIdx === files.length - 1);
+      await this.sendFileItem(fileItem, fIdx, fIdx === files.length - 1, signal);
     }
   }
 
-  async sendFileItem(fileItem, fileIndex, isLastFile) {
+  async sendFileItem(fileItem, fileIndex, isLastFile, signal) {
     const file = fileItem.file || fileItem;
-    if (!file) {
-      console.error('[Protocol] Tệp tin không tồn tại để gửi:', fileItem);
-      return;
-    }
-
     const fileSize = file.size;
-    const totalChunks = Math.ceil(fileSize / CHUNK_SIZE) || 1;
-
-    console.log(`[Protocol] Bắt đầu gửi file "${fileItem.name || file.name}": dung lượng ${fileSize} bytes, ${totalChunks} chunks`);
+    const maxMessage = this.conn.peerConnection?.sctp?.maxMessageSize;
+    const chunkSize = maxMessage > 0 ? Math.min(CHUNK_SIZE, maxMessage - HEADER_SIZE) : CHUNK_SIZE;
+    if (chunkSize <= 0) throw new Error('DataChannel message limit too small');
+    const totalChunks = Math.ceil(fileSize / chunkSize);
+    const batchSize = Math.floor(READ_SIZE / chunkSize) * chunkSize;
 
     let checksum = null;
-    if (fileSize <= 100 * 1024 * 1024 && fileSize > 0) {
-      try {
-        const buffer = await file.arrayBuffer();
-        checksum = await calculateSha256(buffer);
-      } catch (e) {
-        console.warn('Lỗi tính SHA-256:', e);
-      }
+    let cached = null;
+    if (fileSize <= 100 * 1024 * 1024 && fileSize > 0 && window.crypto?.subtle) {
+      cached = await file.arrayBuffer();
+      if (signal.aborted) return;
+      checksum = await calculateSha256(cached);
     }
+    if (signal.aborted) return;
 
     this.sendMessage(PROTOCOL_TYPES.FILE_META, {
       fileIndex,
@@ -500,82 +534,92 @@ export class TransferCoordinator {
     let offset = 0;
     let chunkIndex = 0;
 
-    while (offset < fileSize && !this.isCancelled) {
-      await this.waitForBufferDrain();
+    const dc = this.conn.dataChannel;
+    while (offset < fileSize && !signal.aborted) {
+      // Read many packets at once, reusing the checksum buffer for smaller files.
+      const end = Math.min(offset + batchSize, fileSize);
+      const batch = cached || await file.slice(offset, end).arrayBuffer();
+      const base = cached ? 0 : offset;
+      if (batch.byteLength < end - base) throw new Error('Incomplete file read');
 
-      const sliceEnd = Math.min(offset + CHUNK_SIZE, fileSize);
-      const sliceBlob = file.slice(offset, sliceEnd);
-      const chunkBuffer = await sliceBlob.arrayBuffer();
+      while (offset < end) {
+        if (signal.aborted) return;
+        const chunkLen = Math.min(chunkSize, end - offset);
+        if (dc && dc.bufferedAmount + HEADER_SIZE + chunkLen > MAX_BUFFERED_AMOUNT) {
+          await this.waitForBufferDrain(dc, signal);
+          if (signal.aborted) return;
+        }
+        if (!this.conn.open || (dc && dc.readyState !== 'open')) throw new Error('Channel closed');
+        const chunk = new Uint8Array(batch, offset - base, chunkLen);
+        this.conn.send(createBinaryChunkPacket(fileIndex, chunkIndex, chunk));
 
-      const packet = createBinaryChunkPacket(fileIndex, chunkIndex, chunkBuffer);
-      
-      try {
-        this.conn.send(packet);
-      } catch (e) {
-        console.error('[Protocol] Lỗi gửi chunk qua DataChannel:', e);
+        offset += chunkLen;
+        chunkIndex++;
+        this.outTransferredBytes += chunkLen;
+        this.outBytesSinceLastSpeed += chunkLen;
+
+        const now = Date.now();
+        const delta = (now - this.outLastSpeedUpdate) / 1000;
+        if (delta >= 0.5) {
+          this.outCurrentSpeed = Math.round(this.outBytesSinceLastSpeed / delta);
+          this.outLastSpeedUpdate = now;
+          this.outBytesSinceLastSpeed = 0;
+        }
+
+        if (offset !== fileSize && now - this.outLastProgress < PROGRESS_INTERVAL_MS) continue;
+        this.outLastProgress = now;
+        const currentFileProgress = fileSize > 0 ? (offset / fileSize) * 100 : 100;
+        const totalProgress = this.outTotalBytes > 0
+          ? Math.min(100, (this.outTransferredBytes / this.outTotalBytes) * 100)
+          : 100;
+
+        const eta = this.outCurrentSpeed > 0 ? Math.round((this.outTotalBytes - this.outTransferredBytes) / this.outCurrentSpeed) : 0;
+
+        this.onProgress({
+          mode: 'sending',
+          fileIndex,
+          totalFiles: this.outLocalFiles.length || 1,
+          fileName: fileItem.name || file.name,
+          currentFileProgress,
+          totalProgress,
+          transferredBytes: this.outTransferredBytes,
+          totalBytes: this.outTotalBytes,
+          speed: this.outCurrentSpeed,
+          eta
+        });
       }
-
-      const chunkLen = chunkBuffer.byteLength;
-      offset += chunkLen;
-      chunkIndex++;
-      this.outTransferredBytes += chunkLen;
-      this.outBytesSinceLastSpeed += chunkLen;
-
-      const now = Date.now();
-      const delta = (now - this.outLastSpeedUpdate) / 1000;
-      if (delta >= 0.5) {
-        this.outCurrentSpeed = Math.round(this.outBytesSinceLastSpeed / delta);
-        this.outLastSpeedUpdate = now;
-        this.outBytesSinceLastSpeed = 0;
-      }
-
-      const currentFileProgress = fileSize > 0 ? (offset / fileSize) * 100 : 100;
-      const totalProgress = this.outTotalBytes > 0
-        ? Math.min(100, (this.outTransferredBytes / this.outTotalBytes) * 100)
-        : 100;
-
-      const eta = this.outCurrentSpeed > 0 ? Math.round((this.outTotalBytes - this.outTransferredBytes) / this.outCurrentSpeed) : 0;
-
-      this.onProgress({
-        mode: 'sending',
-        fileIndex,
-        totalFiles: this.outLocalFiles.length || 1,
-        fileName: fileItem.name || file.name,
-        currentFileProgress,
-        totalProgress,
-        transferredBytes: this.outTransferredBytes,
-        totalBytes: this.outTotalBytes,
-        speed: this.outCurrentSpeed,
-        eta
-      });
     }
 
-    if (!this.isCancelled) {
-      this.sendMessage(PROTOCOL_TYPES.FILE_COMPLETE, {
-        fileIndex,
-        isLastFile
-      });
+    if (!signal.aborted) {
+      this.sendMessage(PROTOCOL_TYPES.FILE_COMPLETE, { fileIndex, isLastFile });
     }
   }
 
-  waitForBufferDrain() {
-    return new Promise((resolve) => {
-      const dc = this.conn?.dataChannel;
-      if (!dc || dc.bufferedAmount <= MAX_BUFFERED_AMOUNT) {
-        return resolve();
-      }
-
+  waitForBufferDrain(dc, signal) {
+    return new Promise((resolve, reject) => {
       dc.bufferedAmountLowThreshold = MAX_BUFFERED_AMOUNT / 2;
-      const onLow = () => {
-        dc.removeEventListener('bufferedamountlow', onLow);
-        resolve();
+      const deadline = Date.now() + 30_000;
+      const finish = () => {
+        clearInterval(poll);
+        dc.removeEventListener('bufferedamountlow', check);
+        dc.removeEventListener('close', check);
+        signal.removeEventListener('abort', check);
       };
-      dc.addEventListener('bufferedamountlow', onLow);
-
-      setTimeout(() => {
-        dc.removeEventListener('bufferedamountlow', onLow);
-        resolve();
-      }, 500);
+      const check = () => {
+        if (signal.aborted || dc.bufferedAmount <= dc.bufferedAmountLowThreshold) {
+          finish();
+          resolve();
+        } else if (dc.readyState !== 'open' || Date.now() >= deadline) {
+          finish();
+          reject(new Error('Channel closed or stalled'));
+        }
+      };
+      // A missed event must not leave the sender stalled or bypass backpressure.
+      const poll = setInterval(check, 50);
+      dc.addEventListener('bufferedamountlow', check);
+      dc.addEventListener('close', check);
+      signal.addEventListener('abort', check);
+      check();
     });
   }
 }
